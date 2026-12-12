@@ -4,6 +4,9 @@ A `no_std` HAL for the BL808 M0/E907 in machine mode. It uses static storage and
 
 - [Public API, memory map and execution contracts](docs/CONTRACTS.md)
 - [Ox64 peripheral qualification](docs/BENCH.md)
+- [Pinned build and licensing information](docs/DEVELOPMENT.md)
+- [Register provenance](docs/REGISTER-PROVENANCE.md)
+- [API migration from the initial release](docs/API-CHANGES.md)
 
 For a checkout at `$HOME/PersonalCode/bl808-hal`, build the peripheral qualification image and run the offline checks from any directory:
 

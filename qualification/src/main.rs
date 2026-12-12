@@ -9,7 +9,7 @@ use bl808_hal::{
     interrupt::{self, Clic, Trigger},
     security::Entropy,
     system,
-    time::{self, Monotonic},
+    time::{self, Monotonic, PollBudget},
     uart::{self, Uart0},
     watchdog::Watchdog,
 };
@@ -88,7 +88,7 @@ extern "C" fn irq_handler() {
         match trap.code() {
             interrupt::MTIME => {
                 unsafe {
-                    time::set_compare(u64::MAX);
+                    time::set_compare_us(u64::MAX);
                 }
                 TIMER_COUNT.fetch_add(1, Relaxed);
                 return;
@@ -138,7 +138,9 @@ fn gpio_test(out: &mut Pin) -> Result<(), &'static str> {
         a.arm();
     });
     out.write(true);
-    let a = time::poll(100_000, || IN_A_COUNT.load(Relaxed) == 1);
+    let a = PollBudget::new(100_000, 3_200_000)
+        .wait(|| IN_A_COUNT.load(Relaxed) == 1)
+        .is_ok();
     let b = IN_B_COUNT.load(Relaxed) == 0;
     interrupt::masked(|| unsafe {
         (&mut *addr_of_mut!(IN_A)).as_mut().unwrap().disarm();
@@ -146,10 +148,14 @@ fn gpio_test(out: &mut Pin) -> Result<(), &'static str> {
     });
     out.write(false);
     // Allow the Schmitt input and synchronous edge sampler to settle.
-    let start = time::low();
-    time::poll(1000, || time::low().wrapping_sub(start) >= 10);
+    let start = time::now_us_low();
+    PollBudget::new(1000, 32_000)
+        .wait(|| time::now_us_low().wrapping_sub(start) >= 10)
+        .map_err(|_| "GPIO settling timeout")?;
     out.write(true);
-    let second = time::poll(100_000, || IN_B_COUNT.load(Relaxed) == 1);
+    let second = PollBudget::new(100_000, 3_200_000)
+        .wait(|| IN_B_COUNT.load(Relaxed) == 1)
+        .is_ok();
     interrupt::masked(|| unsafe { (&mut *addr_of_mut!(IN_B)).as_mut().unwrap().disarm() });
     out.write(false);
     if a && b && second && IN_A_COUNT.load(Relaxed) == 1 {
@@ -162,23 +168,28 @@ fn gpio_test(out: &mut Pin) -> Result<(), &'static str> {
 fn flash_test(base: u32, program: bool, timer: &mut Monotonic) -> Result<(), flash::Error> {
     let ram = addr_of!(__flash_ram) as usize..addr_of!(__flash_ram_end) as usize;
     let end = base.checked_add(4096).ok_or(flash::Error::OutOfBounds)?;
-    let mut flash = unsafe { Flash::claim(FLASH, base..end, ram, timer.frequency())? };
+    let mut flash = unsafe { Flash::claim(FLASH, base..end, ram)? };
     let mut data = [0; 32];
     flash.read(0, &mut data)?;
     log!("FLASH read and JEDEC PASS at {:08x}", base);
     if !program {
         return Ok(());
     }
-    let before = timer.now().map_err(|_| flash::Error::Verify)?;
+    let before = timer.now_us().map_err(|_| flash::Error::Verify)?;
     let count = TIMER_COUNT.load(Relaxed);
-    let mask = interrupt::mask();
-    timer.set_deadline(before + 500);
-    let result = flash.erase(0, 4096);
-    let elapsed = timer.now().map(|now| now.saturating_sub(before));
-    interrupt::restore(mask);
+    let (result, elapsed) = interrupt::masked(|| {
+        timer.set_deadline_us(before + 500);
+        let result = flash.erase(0, 4096);
+        let elapsed = timer.now_us().map(|now| now.saturating_sub(before));
+        (result, elapsed)
+    });
     result?;
     let elapsed = elapsed.map_err(|_| flash::Error::Verify)?;
-    if elapsed < 500 || !time::poll(100_000, || TIMER_COUNT.load(Relaxed) != count) {
+    if elapsed < 500
+        || !PollBudget::new(100_000, 3_200_000)
+            .wait(|| TIMER_COUNT.load(Relaxed) != count)
+            .is_ok()
+    {
         return Err(flash::Error::Verify);
     }
     // Cross a page boundary to exercise both page program commands.
@@ -257,7 +268,7 @@ extern "C" fn boot() -> ! {
             addr_of!(__flash_ram_end) as usize - dest as usize,
         );
     }
-    let mut timer = unsafe { Monotonic::configure(CLOCKS.m0_timer_source_hz, 1_000_000) }.unwrap();
+    let mut timer = unsafe { Monotonic::configure(CLOCKS.m0_timer_source_hz) }.unwrap();
     timer.park();
     let mut clic = unsafe { Clic::initialize() }.unwrap();
     let max = ((1u16 << clic.level_bits()) - 1) as u8;
@@ -280,12 +291,14 @@ extern "C" fn boot() -> ! {
         addr_of_mut!(IN_A).write(Some(a));
         addr_of_mut!(IN_B).write(Some(b));
         interrupt::install_vector(irq_entry as *const () as usize).unwrap();
-        interrupt::enable_global();
+        interrupt::raw::enable_global();
     }
-    let start = timer.now().unwrap();
-    timer.set_deadline(start + 2000);
-    let fired = time::poll(100_000, || TIMER_COUNT.load(Relaxed) == 1);
-    let elapsed = timer.now().unwrap() - start;
+    let start = timer.now_us().unwrap();
+    timer.set_deadline_us(start + 2000);
+    let fired = PollBudget::new(100_000, 3_200_000)
+        .wait(|| TIMER_COUNT.load(Relaxed) == 1)
+        .is_ok();
+    let elapsed = timer.now_us().unwrap() - start;
     log!(
         "MTIME {} compare elapsed={} ticks frequency={:?}",
         if fired && elapsed >= 2000 {
@@ -299,7 +312,10 @@ extern "C" fn boot() -> ! {
     interrupt::set_software_pending(true);
     log!(
         "software IRQ {}",
-        if time::poll(100_000, || SOFT_COUNT.load(Relaxed) == 1) {
+        if PollBudget::new(100_000, 3_200_000)
+            .wait(|| SOFT_COUNT.load(Relaxed) == 1)
+            .is_ok()
+        {
             "PASS"
         } else {
             "FAIL"
@@ -340,11 +356,14 @@ extern "C" fn boot() -> ! {
                 }
                 b'R' => {
                     log!("WDT reset after a feed");
-                    if !time::poll(100_000, || uart.tx_idle()) {
+                    if !PollBudget::new(100_000, 3_200_000)
+                        .wait(|| uart.tx_idle())
+                        .is_ok()
+                    {
                         system::halt();
                     }
                     if wdt.configure_crystal(CLOCKS.crystal_hz, 100).is_ok() {
-                        wdt.start();
+                        wdt.start().unwrap();
                         wdt.feed();
                     }
                     system::halt();

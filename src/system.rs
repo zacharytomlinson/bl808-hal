@@ -1,5 +1,10 @@
 use crate::mmio::{fence, read};
 use core::arch::{asm, global_asm};
+const CHIP_ID_LOW: u32 = 0x2000_3000;
+const CHIP_ID_HIGH: u32 = 0x2000_3004;
+// T-Head E907 mxstatus enable bits from the proven M0 boot entry.
+const MXSTATUS_STARTUP_BITS: u32 = 0x408000;
+const MSTATUS_FS_INITIAL: u32 = 0x2000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Identification {
@@ -24,14 +29,19 @@ pub fn identify() -> Identification {
         implementation,
         hart,
         isa,
-        chip_id: (u64::from(read(0x2000_3004)) << 32) | u64::from(read(0x2000_3000)),
+        chip_id: (u64::from(read(CHIP_ID_HIGH)) << 32) | u64::from(read(CHIP_ID_LOW)),
     }
 }
 
-/// Early M0 startup, with MIE off and no live floating-point task context.
+/// Set the boot-time M0 CSR state.
+///
+/// # Safety
+/// Use on M0 before the first FP task context exists, with MIE off and a
+/// trap vector capable of handling illegal instructions. Do not overwrite
+/// a saved or live floating-point context.
 pub unsafe fn initialize_core() {
     asm!("csrs 0x7c0, {mx}", "csrs mstatus, {fs}", "csrw fcsr, zero",
-        mx = in(reg) 0x408000u32, fs = in(reg) 0x2000u32, options(nostack));
+        mx = in(reg) MXSTATUS_STARTUP_BITS, fs = in(reg) MSTATUS_FS_INITIAL, options(nostack));
 }
 
 pub fn wait_for_interrupt() {
@@ -40,9 +50,13 @@ pub fn wait_for_interrupt() {
 pub fn barrier() {
     fence();
 }
-/// Copy an executable linker section before publishing it as a handler or
-/// switching away from XIP. The board proves ownership, non-overlap, mapping
-/// and stable physical addresses for both complete ranges.
+/// Copy and synchronize an executable linker section.
+///
+/// # Safety
+/// Both complete ranges must be mapped, valid for read/write as
+/// applicable, nonoverlapping, and exclusively accessible during the
+/// copy. The destination cannot be executing or published as a handler
+/// until synchronization completes. Other harts require their own fence.
 pub unsafe fn relocate_code(source: *const u8, destination: *mut u8, len: usize) {
     core::ptr::copy_nonoverlapping(source, destination, len);
     asm!("fence rw,rw", "fence.i", options(nostack));
@@ -98,8 +112,8 @@ pub fn reset_cause(wdt: &mut crate::watchdog::Watchdog) -> ResetCause {
 pub fn reset(
     mut wdt: crate::watchdog::Watchdog,
     crystal_hz: u32,
-) -> Result<core::convert::Infallible, &'static str> {
+) -> Result<core::convert::Infallible, crate::watchdog::Error> {
     wdt.configure_crystal(crystal_hz, 100)?;
-    wdt.start();
+    wdt.start()?;
     halt()
 }

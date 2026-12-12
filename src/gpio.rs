@@ -3,9 +3,30 @@ use crate::{
     interrupt,
     mmio::{change, fence, read, write, GLB},
 };
+// GLB_GPIO_CFG0 through CFG45 in glb_reg.h.
 const CFG: u32 = GLB + 0x8c4;
-const MASK: u32 = 1 << 22;
+const PIN_COUNT: u32 = 46;
+const PIN_STRIDE: u32 = 4;
+const INPUT_ENABLE: u32 = 1;
+const SCHMITT: u32 = 1 << 1;
+const DRIVE_SHIFT: u32 = 2;
+const OUTPUT_ENABLE: u32 = 1 << 6;
+const FUNCTION_SHIFT: u32 = 8;
+const FUNCTION_MAX: u8 = 31;
+const SOFTWARE_GPIO: u32 = 11 << FUNCTION_SHIFT;
+const EDGE_SHIFT: u32 = 16;
+const EDGE_MASK: u32 = 15 << EDGE_SHIFT;
 const CLEAR: u32 = 1 << 20;
+const PENDING: u32 = 1 << 21;
+const MASK: u32 = 1 << 22;
+const OUTPUT_SHIFT: u32 = 24;
+const OUTPUT_VALUE: u32 = 1 << OUTPUT_SHIFT;
+const INPUT_VALUE: u32 = 1 << 28;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Function,
+}
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug)]
@@ -32,16 +53,23 @@ pub enum Edge {
 
 pub struct Gpio {
     available: u64,
+    _local: core::marker::PhantomData<*mut ()>,
 }
 pub struct Pin {
     number: u8,
+    _local: core::marker::PhantomData<*mut ()>,
 }
 impl Gpio {
-    /// The board determines which pins are routed and free to use. Exclude
-    /// boot flash, debug and any pins already owned by another core/device.
+    /// Take a board-selected set of pins.
+    ///
+    /// # Safety
+    /// Claim only exclusively owned pins. Exclude boot flash and pins shared
+    /// with debug, UART routing, other cores or other pin owners. The board
+    /// controls electrical limits and the shared bank interrupt.
     pub unsafe fn claim(board_mask: u64) -> Self {
         Self {
-            available: board_mask & ((1u64 << 46) - 1),
+            available: board_mask & ((1u64 << PIN_COUNT) - 1),
+            _local: core::marker::PhantomData,
         }
     }
     pub fn take(&mut self, number: u8) -> Option<Pin> {
@@ -50,26 +78,40 @@ impl Gpio {
             return None;
         }
         self.available &= !bit;
-        Some(Pin { number })
+        Some(Pin {
+            number,
+            _local: core::marker::PhantomData,
+        })
     }
 }
 impl Pin {
     fn addr(&self) -> u32 {
-        CFG + 4 * u32::from(self.number)
+        CFG + PIN_STRIDE * u32::from(self.number)
     }
     pub const fn number(&self) -> u8 {
         self.number
     }
     pub fn input(&mut self, pull: Pull) {
-        write(self.addr(), MASK | (11 << 8) | pull as u32 | 3);
+        write(
+            self.addr(),
+            MASK | SOFTWARE_GPIO | pull as u32 | INPUT_ENABLE | SCHMITT,
+        );
     }
     pub fn output(&mut self, drive: Drive, high: bool) {
         write(
             self.addr(),
-            MASK | (11 << 8) | ((drive as u32) << 2) | (1 << 6) | ((high as u32) << 24),
+            MASK | SOFTWARE_GPIO
+                | ((drive as u32) << DRIVE_SHIFT)
+                | OUTPUT_ENABLE
+                | ((high as u32) << OUTPUT_SHIFT),
         );
     }
-    /// The pad owner must verify the function and its electrical suitability.
+    /// Configure the alternate function and directions.
+    ///
+    /// # Safety
+    /// Verify the mux choice and electrical wiring for the board. Quiesce
+    /// the previous function and serialize with the new peripheral owner and
+    /// any interrupt handler accessing the pad.
     pub unsafe fn alternate(
         &mut self,
         index: u8,
@@ -77,30 +119,34 @@ impl Pin {
         drive: Drive,
         input: bool,
         output: bool,
-    ) -> Result<(), &'static str> {
-        if index > 31 {
-            return Err("GPIO function");
+    ) -> Result<(), Error> {
+        if index > FUNCTION_MAX {
+            return Err(Error::Function);
         }
         write(
             self.addr(),
-            MASK | ((index as u32) << 8)
+            MASK | ((index as u32) << FUNCTION_SHIFT)
                 | pull as u32
-                | ((drive as u32) << 2)
-                | if input { 3 } else { 2 }
-                | ((output as u32) << 6),
+                | ((drive as u32) << DRIVE_SHIFT)
+                | if input {
+                    INPUT_ENABLE | SCHMITT
+                } else {
+                    SCHMITT
+                }
+                | if output { OUTPUT_ENABLE } else { 0 },
         );
         Ok(())
     }
     pub fn read(&self) -> bool {
-        read(self.addr()) & (1 << 28) != 0
+        read(self.addr()) & INPUT_VALUE != 0
     }
     pub fn write(&mut self, high: bool) {
-        interrupt::masked(|| change(self.addr(), 1 << 24, (high as u32) << 24));
+        interrupt::masked(|| change(self.addr(), OUTPUT_VALUE, (high as u32) << OUTPUT_SHIFT));
     }
     /// Set edge type and clear a stale latch while masked. Arm separately.
     pub fn prepare_edge(&mut self, edge: Edge) {
         interrupt::masked(|| {
-            change(self.addr(), 15 << 16, MASK | ((edge as u32) << 16));
+            change(self.addr(), EDGE_MASK, MASK | ((edge as u32) << EDGE_SHIFT));
             self.acknowledge();
         });
     }
@@ -116,7 +162,7 @@ impl Pin {
         interrupt::masked(|| change(self.addr(), 0, MASK));
     }
     pub fn pending(&self) -> bool {
-        read(self.addr()) & (1 << 21) != 0
+        read(self.addr()) & PENDING != 0
     }
     pub fn armed(&self) -> bool {
         read(self.addr()) & MASK == 0
