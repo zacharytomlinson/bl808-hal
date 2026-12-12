@@ -1,0 +1,12 @@
+[package]
+name = "bl808-hal"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+wlan = []
+
+[dependencies]
+embedded-storage = { version = "=0.3.1", default-features = false }

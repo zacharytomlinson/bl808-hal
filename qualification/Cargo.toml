@@ -1,0 +1,16 @@
+[package]
+name = "bl808-hal-qualification"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+bl808-hal = { path = ".." }
+embedded-storage = "=0.3.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+codegen-units = 1
+debug = 1
